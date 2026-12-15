@@ -26,7 +26,7 @@ function allowedOrigin(origin) {
     if (!origin)
         return true;
     const configured = process.env.ALLOWED_ORIGINS?.split(',').map(value => value.trim()).filter(Boolean);
-    const origins = configured ?? (process.env.NODE_ENV === 'production' ? [] : [
+    const origins = configured?.length ? configured : (process.env.NODE_ENV === 'production' ? ['https://uiu-shuttle-admin.vercel.app'] : [
         'http://localhost:3000', 'http://127.0.0.1:3000',
         'http://localhost:8081', 'http://127.0.0.1:8081', 'http://localhost:19006',
     ]);
