@@ -7,17 +7,18 @@ import { ShuttleGateway } from "./shuttle.gateway";
 declare class ActiveTripQuery extends ListQuery {
     routeId?: string;
 }
+declare class RouteDto {
+    routeNumber: number;
+    name: string;
+    originName: string;
+    destinationName: string;
+    isActive?: boolean;
+}
 declare class AssignmentDto {
     driverId: string;
     busId: string;
     routeId: string;
     direction: "outbound" | "return";
-}
-declare class OccupancyDto {
-    expectedVersion?: number;
-    passengerCount: number;
-    latitude?: number;
-    longitude?: number;
 }
 declare class DriverDto {
     universityId: string;
@@ -67,6 +68,10 @@ export declare class ShuttleController {
         timestamp: string;
     };
     routes(query?: ListQuery, response?: Response): Promise<any[]>;
+    manageRoutes(): Promise<object[]>;
+    createRoute(route: RouteDto): Promise<object>;
+    updateRoute(id: string, route: RouteDto): Promise<object>;
+    deleteRoute(id: string): Promise<object>;
     schedules(query?: ListQuery, response?: Response): Promise<any[]>;
     getSchedulePdfInfo(): any;
     getSchedulePdf(res: Response): void;
@@ -106,7 +111,6 @@ export declare class ShuttleController {
     buses(query?: ListQuery, response?: Response): Promise<any[]>;
     createBus(bus: BusDto): Promise<object>;
     reportSummary(query?: ListQuery, response?: Response): Promise<any[]>;
-    recordOccupancy(tripId: string, occupancy: OccupancyDto, req: any): Promise<object>;
     createDriver(driver: DriverDto): Promise<object>;
     assignments(req: any, query?: ListQuery, response?: Response): Promise<any[]>;
     assign(body: AssignmentDto): Promise<object>;

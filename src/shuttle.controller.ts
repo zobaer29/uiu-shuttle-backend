@@ -8,6 +8,7 @@ import {
   Get,
   HttpException,
   HttpStatus,
+  NotFoundException,
   Param,
   Query,
   Post,
@@ -22,6 +23,7 @@ import * as fs from "fs";
 import * as path from "path";
 import type { Response } from "express";
 import {
+  IsBoolean,
   IsEmail,
   IsByteLength,
   IsUUID,
@@ -52,29 +54,37 @@ class ActiveTripQuery extends ListQuery {
   routeId?:string;
 }
 
+class RouteDto {
+  @IsInt()
+  @Min(1)
+  @Max(999)
+  routeNumber!: number;
+
+  @IsString()
+  @MinLength(2)
+  @MaxLength(255)
+  name!: string;
+
+  @IsString()
+  @MinLength(2)
+  @MaxLength(255)
+  originName!: string;
+
+  @IsString()
+  @MinLength(2)
+  @MaxLength(255)
+  destinationName!: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+}
+
 class AssignmentDto {
   @IsUUID() driverId!:string;
   @IsUUID() busId!:string;
   @IsUUID() routeId!:string;
   @IsIn(["outbound","return"]) direction!:"outbound"|"return";
-}
-
-class OccupancyDto {
-  @IsOptional() @IsInt() @Min(0) expectedVersion?:number;
-  @IsInt()
-  @Min(0)
-  @Max(1000)
-  passengerCount!: number;
-
-  @IsOptional()
-  @IsNumber({ allowNaN: false, allowInfinity: false })
-  @IsLatitude()
-  latitude?: number;
-
-  @IsOptional()
-  @IsNumber({ allowNaN: false, allowInfinity: false })
-  @IsLongitude()
-  longitude?: number;
 }
 
 class DriverDto {
@@ -202,6 +212,96 @@ export class ShuttleController {
   routes(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
     return listPage((sql,values)=>this.database.query(sql,values),`SELECT id, route_number, name, origin_name, destination_name, is_active
          FROM routes WHERE is_active = TRUE `,[],query,response);
+  }
+
+  @Roles("admin")
+  @Get("routes/manage")
+  async manageRoutes() {
+    return (
+      await this.database.query(
+        `SELECT id, route_number, name, origin_name, destination_name, is_active
+         FROM routes
+         ORDER BY route_number ASC, created_at ASC`,
+      )
+    ).rows;
+  }
+
+  @Roles("admin")
+  @Post("routes")
+  async createRoute(@Body() route: RouteDto) {
+    const created = (
+      await this.database.query(
+        `INSERT INTO routes (route_number, name, origin_name, destination_name, is_active)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, route_number, name, origin_name, destination_name, is_active`,
+        [
+          route.routeNumber,
+          route.name.trim(),
+          route.originName.trim(),
+          route.destinationName.trim(),
+          route.isActive ?? true,
+        ],
+      )
+    ).rows[0];
+    this.invalidateTrips();
+    return created;
+  }
+
+  @Roles("admin")
+  @Put("routes/:id")
+  async updateRoute(@Param("id", new ParseUUIDPipe()) id: string, @Body() route: RouteDto) {
+    if (route.isActive === false) {
+      const active = await this.database.query(
+        `SELECT 1 FROM trips WHERE route_id = $1 AND status = 'active' LIMIT 1`,
+        [id],
+      );
+      if (active.rows.length) {
+        throw new ConflictException("End or cancel active trips on this route before deactivating it");
+      }
+    }
+    const updated = (
+      await this.database.query(
+        `UPDATE routes
+         SET route_number = $2,
+             name = $3,
+             origin_name = $4,
+             destination_name = $5,
+             is_active = COALESCE($6, is_active)
+         WHERE id = $1
+         RETURNING id, route_number, name, origin_name, destination_name, is_active`,
+        [
+          id,
+          route.routeNumber,
+          route.name.trim(),
+          route.originName.trim(),
+          route.destinationName.trim(),
+          route.isActive ?? null,
+        ],
+      )
+    ).rows[0];
+    if (!updated) throw new NotFoundException("Route not found");
+    this.invalidateTrips();
+    return updated;
+  }
+
+  @Roles("admin")
+  @Delete("routes/:id")
+  async deleteRoute(@Param("id", new ParseUUIDPipe()) id: string) {
+    try {
+      const deleted = (
+        await this.database.query(`DELETE FROM routes WHERE id = $1 RETURNING id`, [id])
+      ).rows[0];
+      if (!deleted) throw new NotFoundException("Route not found");
+      this.invalidateTrips();
+      return deleted;
+    } catch (error) {
+      if ((error as { code?: string }).code === "23503") {
+        throw new ConflictException(
+          "Remove active or assigned driver assignments on this route before deleting it",
+        );
+      }
+      throw error;
+    }
   }
 
   @Public()
@@ -508,45 +608,8 @@ export class ShuttleController {
   @Roles("admin")
   @Get("reports/summary")
   reportSummary(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
-    return listPage((sql,values)=>this.database.query(sql,values),`SELECT r.id,r.name AS route_name,COALESCE(s.trip_count,0)::text AS trip_count,
-      (SELECT sum(t.passenger_count)::text FROM trips t WHERE t.route_id=r.id AND t.status='active') AS passenger_count
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT r.id,r.name AS route_name,COALESCE(s.trip_count,0)::text AS trip_count
       FROM routes r LEFT JOIN route_trip_totals s ON s.route_id=r.id`,[],query,response);
-  }
-
-  @Roles("driver", "admin")
-  @Post("trips/:tripId/occupancy")
-  async recordOccupancy(
-    @Param("tripId", new ParseUUIDPipe()) tripId: string,
-    @Body() occupancy: OccupancyDto,
-    @Req() req: any,
-  ) {
-    return this.database
-      .query(
-        `WITH authorized_trip AS MATERIALIZED (
-           SELECT id FROM trips
-           WHERE id = $1 AND status = 'active' AND ($5::text = 'admin' OR driver_id = $6::uuid)
-           FOR UPDATE
-         )
-         INSERT INTO occupancy_events
-           (trip_id, event_type, passenger_count, latitude, longitude, revision)
-         SELECT id, 'adjusted', $2, $3, $4, $7::int FROM authorized_trip
-         RETURNING id, trip_id, passenger_count, recorded_at, revision`,
-        [
-          tripId,
-          occupancy.passengerCount,
-          occupancy.latitude ?? null,
-          occupancy.longitude ?? null,
-          req.user.role, req.user.id, occupancy.expectedVersion === undefined ? null : occupancy.expectedVersion+1,
-        ],
-      )
-      .then((result) => {
-        if (!result.rows[0]) throw new ForbiddenException("Active trip is not owned by this driver");
-        this.invalidateTrips();
-        return result.rows[0];
-      }).catch((error:{code?:string})=>{
-        if(error.code==='23505')throw new ConflictException('Occupancy changed; refresh the trip before retrying');
-        throw error;
-      });
   }
 
   @Roles("admin")

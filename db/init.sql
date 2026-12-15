@@ -19,13 +19,13 @@ SET LOCAL ROLE shuttle_migrator;
 -- Runtime permissions reflect current controller queries and the retention job.
 GRANT SELECT ON app_users, routes, schedules, service_contacts, buses, trips,
   trip_locations, occupancy_events, user_locations TO shuttle_app;
-GRANT INSERT ON app_users, schedules, buses, trips, trip_locations,
+GRANT INSERT ON app_users, routes, schedules, buses, trips, trip_locations,
   occupancy_events, user_locations TO shuttle_app;
-GRANT UPDATE ON trips TO shuttle_app;
+GRANT UPDATE ON trips, routes TO shuttle_app;
 -- PostgreSQL FOR UPDATE SKIP LOCKED in the existing retention query requires
 -- UPDATE on at least one column. Do not grant general GPS UPDATE privileges.
 GRANT UPDATE (id) ON trip_locations, user_locations TO shuttle_app;
-GRANT DELETE ON schedules, trip_locations, user_locations TO shuttle_app;
+GRANT DELETE ON routes, schedules, trip_locations, user_locations TO shuttle_app;
 -- No schema CREATE, TRUNCATE, ownership, role membership, or migration-ledger access.
 -- New tables intentionally require explicit grants in their migration.
 COMMIT;

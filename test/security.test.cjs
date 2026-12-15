@@ -26,12 +26,11 @@ test('missing, short and former fallback JWT secrets fail closed', () => {
  assert.equal(jwtSecret(new ConfigService({JWT_SECRET: strong})), strong);
 });
 
-for (const method of ['endTrip', 'cancelTrip', 'recordLocation', 'recordOccupancy']) {
+for (const method of ['endTrip', 'cancelTrip', 'recordLocation']) {
  test(`${method} constrains mutation to active trip and authenticated owner`, async () => {
   const calls = [];
   const controller = new ShuttleController({query: async (sql, params) => { calls.push({sql,params}); return {rows: []}; }}, {});
   const action = method === 'recordLocation' ? controller[method](tripId, location, driver)
-   : method === 'recordOccupancy' ? controller[method](tripId, {...location, passengerCount: 3}, driver)
    : controller[method](tripId, driver);
   await assert.rejects(action, /not owned/);
   assert.match(calls[0].sql, /status = 'active'/);

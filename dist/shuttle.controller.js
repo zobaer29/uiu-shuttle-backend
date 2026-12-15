@@ -33,6 +33,42 @@ __decorate([
     (0, class_validator_1.IsUUID)(),
     __metadata("design:type", String)
 ], ActiveTripQuery.prototype, "routeId", void 0);
+class RouteDto {
+    routeNumber;
+    name;
+    originName;
+    destinationName;
+    isActive;
+}
+__decorate([
+    (0, class_validator_1.IsInt)(),
+    (0, class_validator_1.Min)(1),
+    (0, class_validator_1.Max)(999),
+    __metadata("design:type", Number)
+], RouteDto.prototype, "routeNumber", void 0);
+__decorate([
+    (0, class_validator_1.IsString)(),
+    (0, class_validator_1.MinLength)(2),
+    (0, class_validator_1.MaxLength)(255),
+    __metadata("design:type", String)
+], RouteDto.prototype, "name", void 0);
+__decorate([
+    (0, class_validator_1.IsString)(),
+    (0, class_validator_1.MinLength)(2),
+    (0, class_validator_1.MaxLength)(255),
+    __metadata("design:type", String)
+], RouteDto.prototype, "originName", void 0);
+__decorate([
+    (0, class_validator_1.IsString)(),
+    (0, class_validator_1.MinLength)(2),
+    (0, class_validator_1.MaxLength)(255),
+    __metadata("design:type", String)
+], RouteDto.prototype, "destinationName", void 0);
+__decorate([
+    (0, class_validator_1.IsOptional)(),
+    (0, class_validator_1.IsBoolean)(),
+    __metadata("design:type", Boolean)
+], RouteDto.prototype, "isActive", void 0);
 class AssignmentDto {
     driverId;
     busId;
@@ -55,36 +91,6 @@ __decorate([
     (0, class_validator_1.IsIn)(["outbound", "return"]),
     __metadata("design:type", String)
 ], AssignmentDto.prototype, "direction", void 0);
-class OccupancyDto {
-    expectedVersion;
-    passengerCount;
-    latitude;
-    longitude;
-}
-__decorate([
-    (0, class_validator_1.IsOptional)(),
-    (0, class_validator_1.IsInt)(),
-    (0, class_validator_1.Min)(0),
-    __metadata("design:type", Number)
-], OccupancyDto.prototype, "expectedVersion", void 0);
-__decorate([
-    (0, class_validator_1.IsInt)(),
-    (0, class_validator_1.Min)(0),
-    (0, class_validator_1.Max)(1000),
-    __metadata("design:type", Number)
-], OccupancyDto.prototype, "passengerCount", void 0);
-__decorate([
-    (0, class_validator_1.IsOptional)(),
-    (0, class_validator_1.IsNumber)({ allowNaN: false, allowInfinity: false }),
-    (0, class_validator_1.IsLatitude)(),
-    __metadata("design:type", Number)
-], OccupancyDto.prototype, "latitude", void 0);
-__decorate([
-    (0, class_validator_1.IsOptional)(),
-    (0, class_validator_1.IsNumber)({ allowNaN: false, allowInfinity: false }),
-    (0, class_validator_1.IsLongitude)(),
-    __metadata("design:type", Number)
-], OccupancyDto.prototype, "longitude", void 0);
 class DriverDto {
     universityId;
     email;
@@ -243,6 +249,66 @@ let ShuttleController = class ShuttleController {
     routes(query = {}, response) {
         return (0, pagination_1.listPage)((sql, values) => this.database.query(sql, values), `SELECT id, route_number, name, origin_name, destination_name, is_active
          FROM routes WHERE is_active = TRUE `, [], query, response);
+    }
+    async manageRoutes() {
+        return (await this.database.query(`SELECT id, route_number, name, origin_name, destination_name, is_active
+         FROM routes
+         ORDER BY route_number ASC, created_at ASC`)).rows;
+    }
+    async createRoute(route) {
+        const created = (await this.database.query(`INSERT INTO routes (route_number, name, origin_name, destination_name, is_active)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, route_number, name, origin_name, destination_name, is_active`, [
+            route.routeNumber,
+            route.name.trim(),
+            route.originName.trim(),
+            route.destinationName.trim(),
+            route.isActive ?? true,
+        ])).rows[0];
+        this.invalidateTrips();
+        return created;
+    }
+    async updateRoute(id, route) {
+        if (route.isActive === false) {
+            const active = await this.database.query(`SELECT 1 FROM trips WHERE route_id = $1 AND status = 'active' LIMIT 1`, [id]);
+            if (active.rows.length) {
+                throw new common_1.ConflictException("End or cancel active trips on this route before deactivating it");
+            }
+        }
+        const updated = (await this.database.query(`UPDATE routes
+         SET route_number = $2,
+             name = $3,
+             origin_name = $4,
+             destination_name = $5,
+             is_active = COALESCE($6, is_active)
+         WHERE id = $1
+         RETURNING id, route_number, name, origin_name, destination_name, is_active`, [
+            id,
+            route.routeNumber,
+            route.name.trim(),
+            route.originName.trim(),
+            route.destinationName.trim(),
+            route.isActive ?? null,
+        ])).rows[0];
+        if (!updated)
+            throw new common_1.NotFoundException("Route not found");
+        this.invalidateTrips();
+        return updated;
+    }
+    async deleteRoute(id) {
+        try {
+            const deleted = (await this.database.query(`DELETE FROM routes WHERE id = $1 RETURNING id`, [id])).rows[0];
+            if (!deleted)
+                throw new common_1.NotFoundException("Route not found");
+            this.invalidateTrips();
+            return deleted;
+        }
+        catch (error) {
+            if (error.code === "23503") {
+                throw new common_1.ConflictException("Remove active or assigned driver assignments on this route before deleting it");
+            }
+            throw error;
+        }
     }
     schedules(query = {}, response) {
         return (0, pagination_1.listPage)((sql, values) => this.database.query(sql, values), `SELECT schedules.id, schedules.direction, schedules.departure_time,
@@ -459,37 +525,8 @@ let ShuttleController = class ShuttleController {
             .then((result) => result.rows[0]);
     }
     reportSummary(query = {}, response) {
-        return (0, pagination_1.listPage)((sql, values) => this.database.query(sql, values), `SELECT r.id,r.name AS route_name,COALESCE(s.trip_count,0)::text AS trip_count,
-      (SELECT sum(t.passenger_count)::text FROM trips t WHERE t.route_id=r.id AND t.status='active') AS passenger_count
+        return (0, pagination_1.listPage)((sql, values) => this.database.query(sql, values), `SELECT r.id,r.name AS route_name,COALESCE(s.trip_count,0)::text AS trip_count
       FROM routes r LEFT JOIN route_trip_totals s ON s.route_id=r.id`, [], query, response);
-    }
-    async recordOccupancy(tripId, occupancy, req) {
-        return this.database
-            .query(`WITH authorized_trip AS MATERIALIZED (
-           SELECT id FROM trips
-           WHERE id = $1 AND status = 'active' AND ($5::text = 'admin' OR driver_id = $6::uuid)
-           FOR UPDATE
-         )
-         INSERT INTO occupancy_events
-           (trip_id, event_type, passenger_count, latitude, longitude, revision)
-         SELECT id, 'adjusted', $2, $3, $4, $7::int FROM authorized_trip
-         RETURNING id, trip_id, passenger_count, recorded_at, revision`, [
-            tripId,
-            occupancy.passengerCount,
-            occupancy.latitude ?? null,
-            occupancy.longitude ?? null,
-            req.user.role, req.user.id, occupancy.expectedVersion === undefined ? null : occupancy.expectedVersion + 1,
-        ])
-            .then((result) => {
-            if (!result.rows[0])
-                throw new common_1.ForbiddenException("Active trip is not owned by this driver");
-            this.invalidateTrips();
-            return result.rows[0];
-        }).catch((error) => {
-            if (error.code === '23505')
-                throw new common_1.ConflictException('Occupancy changed; refresh the trip before retrying');
-            throw error;
-        });
     }
     async createDriver(driver) {
         const passwordHash = await (0, bcryptjs_1.hash)(driver.password, 12);
@@ -664,6 +701,38 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], ShuttleController.prototype, "routes", null);
 __decorate([
+    (0, roles_decorator_1.Roles)("admin"),
+    (0, common_1.Get)("routes/manage"),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", Promise)
+], ShuttleController.prototype, "manageRoutes", null);
+__decorate([
+    (0, roles_decorator_1.Roles)("admin"),
+    (0, common_1.Post)("routes"),
+    __param(0, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [RouteDto]),
+    __metadata("design:returntype", Promise)
+], ShuttleController.prototype, "createRoute", null);
+__decorate([
+    (0, roles_decorator_1.Roles)("admin"),
+    (0, common_1.Put)("routes/:id"),
+    __param(0, (0, common_1.Param)("id", new common_1.ParseUUIDPipe())),
+    __param(1, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String, RouteDto]),
+    __metadata("design:returntype", Promise)
+], ShuttleController.prototype, "updateRoute", null);
+__decorate([
+    (0, roles_decorator_1.Roles)("admin"),
+    (0, common_1.Delete)("routes/:id"),
+    __param(0, (0, common_1.Param)("id", new common_1.ParseUUIDPipe())),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [String]),
+    __metadata("design:returntype", Promise)
+], ShuttleController.prototype, "deleteRoute", null);
+__decorate([
     (0, roles_decorator_1.Public)(),
     (0, common_1.Get)("schedules"),
     __param(0, (0, common_1.Query)()),
@@ -830,16 +899,6 @@ __decorate([
     __metadata("design:paramtypes", [pagination_1.ListQuery, Object]),
     __metadata("design:returntype", void 0)
 ], ShuttleController.prototype, "reportSummary", null);
-__decorate([
-    (0, roles_decorator_1.Roles)("driver", "admin"),
-    (0, common_1.Post)("trips/:tripId/occupancy"),
-    __param(0, (0, common_1.Param)("tripId", new common_1.ParseUUIDPipe())),
-    __param(1, (0, common_1.Body)()),
-    __param(2, (0, common_1.Req)()),
-    __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String, OccupancyDto, Object]),
-    __metadata("design:returntype", Promise)
-], ShuttleController.prototype, "recordOccupancy", null);
 __decorate([
     (0, roles_decorator_1.Roles)("admin"),
     (0, common_1.Post)("drivers"),
