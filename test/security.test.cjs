@@ -6,6 +6,9 @@ const { ConfigService } = require('@nestjs/config');
 const { allowedOrigin, jwtSecret } = require('../dist/security-config');
 const { ShuttleController } = require('../dist/shuttle.controller');
 const { ShuttleGateway } = require('../dist/shuttle.gateway');
+const { AuthController, RegisterStudentDto } = require('../dist/auth.controller');
+const { validateSync } = require('class-validator');
+const { plainToInstance } = require('class-transformer');
 const driver = { user: { role: 'driver', id: '11111111-1111-4111-8111-111111111111' } };
 const tripId = '22222222-2222-4222-8222-222222222222';
 const location = { latitude: 23.7, longitude: 90.4 };
@@ -93,4 +96,25 @@ test('malformed and excessive room subscriptions are rejected', () => {
 test('PDF uploads reject non-PDF contents before writing files', () => {
  const controller = new ShuttleController({}, {});
  assert.throws(() => controller.uploadSchedulePdf({buffer:Buffer.from('<script>')}, {}), /No PDF/);
+});
+
+test('student signup requires uiu.ac.bd email and creates student role only', async () => {
+ for (const bad of ['user@gmail.com', 'user@fakeuiu.ac.bd', 'user@uiu.ac.bd.evil.com']) {
+  const dto = plainToInstance(RegisterStudentDto, { fullName: 'Test Student', email: bad, password: 'password123' });
+  assert.ok(validateSync(dto).length > 0, `Expected rejection for ${bad}`);
+ }
+ for (const good of ['student@bscse.uiu.ac.bd', 'student@uiu.ac.bd']) {
+  const dto = plainToInstance(RegisterStudentDto, { fullName: 'Test Student', email: good, password: 'password123' });
+  assert.equal(validateSync(dto).length, 0, `Expected acceptance for ${good}`);
+ }
+ let insertedSql = '';
+ const auth = new AuthController(
+  { query: async (sql, params) => { insertedSql = sql; return { rows: [{ id: tripId, role: 'student', full_name: params[0], email: params[1], university_id: params[2] }] }; } },
+  { signAsync: async () => 'signed-token' },
+  { create: async () => ({ id: 'sid', expires_at: new Date(Date.now() + 3600000) }) },
+ );
+ const res = await auth.register({ fullName: 'UIU Student', email: 'Test@BSCSE.UIU.AC.BD', password: 'password123' });
+ assert.match(insertedSql, /VALUES \('student'/);
+ assert.equal(res.user.role, 'student');
+ assert.equal(res.user.email, 'test@bscse.uiu.ac.bd');
 });
