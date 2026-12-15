@@ -4,21 +4,25 @@ import {
   HttpException,
   HttpStatus,
   Post,
+  Req,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import { Throttle } from "@nestjs/throttler";
-import { IsString, MinLength } from "class-validator";
+import { IsString, MinLength, MaxLength, IsByteLength } from "class-validator";
 import { compare } from "bcryptjs";
 import { DatabaseService } from "./database.service";
+import { SessionService } from './auth/session.service';
 import { Public } from "./auth/roles.decorator";
 
 class LoginDto {
   @IsString()
   @MinLength(1)
+  @MaxLength(255)
   username!: string;
 
   @IsString()
   @MinLength(1)
+  @IsByteLength(1, 72)
   password!: string;
 }
 
@@ -27,6 +31,7 @@ export class AuthController {
   constructor(
     private readonly database: DatabaseService,
     private readonly jwtService: JwtService,
+    private readonly sessions: SessionService,
   ) {}
 
   @Public()
@@ -54,7 +59,9 @@ export class AuthController {
       throw new HttpException("Invalid username or password", HttpStatus.UNAUTHORIZED);
     }
 
+    const session = await this.sessions.create(user.id);
     const payload = {
+      sid: session.id,
       sub: user.id,
       role: user.role,
       fullName: user.full_name,
@@ -62,7 +69,7 @@ export class AuthController {
       universityId: user.university_id,
     };
 
-    const accessToken = await this.jwtService.signAsync(payload);
+    const accessToken = await this.jwtService.signAsync(payload, {expiresIn:Math.max(1,Math.floor((new Date(session.expires_at).getTime()-Date.now())/1000))});
 
     return {
       access_token: accessToken,
@@ -75,4 +82,10 @@ export class AuthController {
       },
     };
   }
+  @Post('logout')
+  async logout(@Req() req: any) {
+    await this.sessions.revoke(req.user);
+    return {success:true};
+  }
+
 }

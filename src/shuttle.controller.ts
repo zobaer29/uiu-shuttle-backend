@@ -1,5 +1,7 @@
 import {
   Body,
+  ConflictException,
+  ParseUUIDPipe,
   Controller,
   Delete,
   ForbiddenException,
@@ -7,12 +9,12 @@ import {
   HttpException,
   HttpStatus,
   Param,
+  Query,
   Post,
   Put,
   Req,
   Res,
   UploadedFile,
-  UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
@@ -21,6 +23,11 @@ import * as path from "path";
 import type { Response } from "express";
 import {
   IsEmail,
+  IsByteLength,
+  IsUUID,
+  MaxLength,
+  Max,
+  Matches,
   IsIn,
   IsInt,
   IsLatitude,
@@ -33,52 +40,78 @@ import {
 } from "class-validator";
 import { hash } from "bcryptjs";
 import { DatabaseService } from "./database.service";
-import { JwtAuthGuard } from "./auth/jwt-auth.guard";
-import { RolesGuard } from "./auth/roles.guard";
 import { Public, Roles } from "./auth/roles.decorator";
+import { RouteAccessService } from './auth/route-access.service';
+import {HistoryQuery,readHistory} from "./gps-history";
+import {ListQuery,listPage} from "./pagination";
 import { ShuttleGateway } from "./shuttle.gateway";
 
+class ActiveTripQuery extends ListQuery {
+  @IsOptional()
+  @IsUUID()
+  routeId?:string;
+}
+
+class AssignmentDto {
+  @IsUUID() driverId!:string;
+  @IsUUID() busId!:string;
+  @IsUUID() routeId!:string;
+  @IsIn(["outbound","return"]) direction!:"outbound"|"return";
+}
+
 class OccupancyDto {
+  @IsOptional() @IsInt() @Min(0) expectedVersion?:number;
   @IsInt()
   @Min(0)
+  @Max(1000)
   passengerCount!: number;
 
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @IsLatitude()
-  latitude!: number;
+  latitude?: number;
 
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @IsLongitude()
-  longitude!: number;
+  longitude?: number;
 }
 
 class DriverDto {
   @IsString()
+  @MaxLength(50)
   @MinLength(2)
   universityId!: string;
 
+  @MaxLength(255)
   @IsEmail()
   email!: string;
 
   @IsString()
+  @MaxLength(255)
   @MinLength(2)
   fullName!: string;
 
   @IsString()
+  @MaxLength(255)
   @MinLength(8)
+  @IsByteLength(8, 72)
   password!: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(50)
   phone?: string;
 }
 
 class TripDto {
-  @IsString()
+  @IsUUID()
   routeId!: string;
 
-  @IsString()
+  @IsUUID()
   busId!: string;
 
-  @IsString()
+  @IsUUID()
   driverId!: string;
 
   @IsIn(["outbound", "return"])
@@ -86,57 +119,71 @@ class TripDto {
 }
 
 class LocationDto {
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @IsLatitude()
   latitude!: number;
 
+  @IsNumber({ allowNaN: false, allowInfinity: false })
   @IsLongitude()
   longitude!: number;
 
   @IsOptional()
   @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
+  @Max(999999.99)
   accuracyMeters?: number;
 }
 
 class StudentLocationDto extends LocationDto {
-  @IsString()
+  @IsUUID()
   studentId!: string;
 }
 
 class BusDto {
   @IsString()
+  @MaxLength(100)
   @MinLength(2)
   registrationNumber!: string;
 
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   displayName?: string;
 
   @IsInt()
   @Min(1)
+  @Max(1000)
   capacity!: number;
 }
 
 class ScheduleDto {
-  @IsString()
+  @IsUUID()
   routeId!: string;
 
   @IsIn(["outbound", "return"])
   direction!: "outbound" | "return";
 
   @IsString()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?(?![\s\S])/)
   departureTime!: string;
 }
 
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller()
 export class ShuttleController {
   private cachedActiveTrips: { data: any[]; timestamp: number } | null = null;
+  private activeTripsPending: Promise<any[]> | null = null;
+  private cacheVersion = 0;
+  private invalidateTrips() {
+    this.cacheVersion++;
+    this.cachedActiveTrips = null;
+    this.activeTripsPending = null;
+  }
   private readonly CACHE_TTL_MS = 5000; // 5-second in-memory cache to handle traffic spikes
 
   constructor(
     private readonly database: DatabaseService,
     private readonly shuttleGateway: ShuttleGateway,
+    private readonly access: RouteAccessService,
   ) {}
 
   @Public()
@@ -152,27 +199,19 @@ export class ShuttleController {
 
   @Public()
   @Get("routes")
-  routes() {
-    return this.database
-      .query(
-        `SELECT id, route_number, name, origin_name, destination_name, is_active
-         FROM routes WHERE is_active = TRUE ORDER BY route_number`,
-      )
-      .then((result) => result.rows);
+  routes(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT id, route_number, name, origin_name, destination_name, is_active
+         FROM routes WHERE is_active = TRUE `,[],query,response);
   }
 
   @Public()
   @Get("schedules")
-  schedules() {
-    return this.database
-      .query(
-        `SELECT schedules.id, schedules.direction, schedules.departure_time,
+  schedules(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT schedules.id, schedules.direction, schedules.departure_time,
                 routes.id AS route_id, routes.name AS route_name
          FROM schedules JOIN routes ON routes.id = schedules.route_id
          WHERE schedules.is_active = TRUE
-         ORDER BY schedules.departure_time`,
-      )
-      .then((result) => result.rows);
+         `,[],query,response);
   }
 
   @Public()
@@ -218,6 +257,11 @@ export class ShuttleController {
     res.setHeader("Content-Disposition", 'inline; filename="time-schedule-of-shuttle-services.pdf"');
     res.setHeader("Cache-Control", "no-cache");
     const stream = fs.createReadStream(filePath);
+    stream.once('error', () => {
+      if (res.headersSent) { res.destroy(); return; }
+      res.removeHeader('Content-Disposition');
+      res.status(503).json({ statusCode: 503, message: 'Service unavailable', error: 'Service Unavailable' });
+    });
     stream.pipe(res);
   }
 
@@ -225,9 +269,9 @@ export class ShuttleController {
   @Post("schedules/pdf")
   @UseInterceptors(
     FileInterceptor("file", {
-      limits: { fileSize: 15 * 1024 * 1024 },
+      limits: { fileSize: 15 * 1024 * 1024, files: 1, fields: 0 },
       fileFilter: (_req, file, cb) => {
-        if (file.mimetype === "application/pdf" || file.originalname.toLowerCase().endsWith(".pdf")) {
+        if (file.mimetype === "application/pdf" && file.originalname.toLowerCase().endsWith(".pdf")) {
           cb(null, true);
         } else {
           cb(new HttpException("Only PDF files are allowed", HttpStatus.BAD_REQUEST), false);
@@ -236,7 +280,7 @@ export class ShuttleController {
     }),
   )
   uploadSchedulePdf(@UploadedFile() file: Express.Multer.File, @Req() req: any) {
-    if (!file) {
+    if (!file || file.buffer.subarray(0, 5).toString() !== "%PDF-") {
       throw new HttpException("No PDF file provided", HttpStatus.BAD_REQUEST);
     }
 
@@ -260,7 +304,7 @@ export class ShuttleController {
 
     fs.writeFileSync(path.join(uploadsDir, "schedule-metadata.json"), JSON.stringify(meta, null, 2));
 
-    this.shuttleGateway.server.emit("schedule:pdfUpdated", {
+    this.shuttleGateway.server?.emit("schedule:pdfUpdated", {
       ...meta,
       url: "/schedules/pdf",
     });
@@ -286,7 +330,7 @@ export class ShuttleController {
       fs.unlinkSync(metaPath);
     }
 
-    this.shuttleGateway.server.emit("schedule:pdfUpdated", { exists: false });
+    this.shuttleGateway.server?.emit("schedule:pdfUpdated", { exists: false });
 
     return { success: true, message: "Schedule PDF deleted" };
   }
@@ -306,7 +350,7 @@ export class ShuttleController {
 
   @Roles("admin")
   @Delete("schedules/:id")
-  async deleteSchedule(@Param("id") id: string) {
+  async deleteSchedule(@Param("id", new ParseUUIDPipe()) id: string) {
     const result = await this.database.query(
       `DELETE FROM schedules WHERE id = $1 RETURNING id`,
       [id],
@@ -317,85 +361,109 @@ export class ShuttleController {
 
   @Public()
   @Get("contacts")
-  contacts() {
-    return this.database
-      .query(
-        `SELECT id, label, phone_number, description, is_emergency
-         FROM service_contacts WHERE is_active = TRUE ORDER BY display_order`,
-      )
-      .then((result) => result.rows);
+  contacts(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT id, label, phone_number, description, is_emergency
+         FROM service_contacts WHERE is_active = TRUE `,[],query,response);
   }
 
-  @Public()
-  @Get("trips/active")
-  async activeTrips() {
+  @Roles('student','driver','admin')
+  @Get('trips/active')
+  async activeTrips(@Req() req:any,@Query() query:ActiveTripQuery={},@Res({passthrough:true}) response?:Response) {
+    if(query.routeId)await this.access.requireRoute(req.user,query.routeId);
+    if(query.limit||query.after){
+      const rows=await listPage((sql,values)=>this.database.query(sql,values),`SELECT t.id,t.driver_id,t.route_id,t.direction,t.status,t.started_at,t.capacity,t.passenger_count,t.occupancy_version,
+        r.name AS route_name,b.display_name,b.registration_number,l.latitude,l.longitude,l.accuracy_meters,l.recorded_at
+        FROM trips t JOIN routes r ON r.id=t.route_id JOIN buses b ON b.id=t.bus_id LEFT JOIN trip_latest_locations l ON l.trip_id=t.id
+        WHERE t.status='active' AND ($3::uuid IS NULL OR t.route_id=$3)
+        AND ($1='admin' OR ($1='student' AND r.is_active) OR ($1='driver' AND t.driver_id=$2))`,[req.user.role,req.user.id,query.routeId??null],query,response);
+      return rows.map(({driver_id,...trip})=>req.user.role==='student'?trip:{...trip,driver_id});
+    }
+    const trips=await this.getActiveTripSnapshot();
+    return trips.filter(trip=>(!query.routeId||trip.route_id===query.routeId)&&(
+      req.user.role==='admin'||(req.user.role==='student'&&trip.route_is_active)||
+      (req.user.role==='driver'&&trip.driver_id===req.user.id)))
+      .map(({route_is_active,driver_id,...trip})=>req.user.role==='student'?trip:{...trip,driver_id});
+  }
+
+  private async getActiveTripSnapshot() {
     const now = Date.now();
     if (this.cachedActiveTrips && now - this.cachedActiveTrips.timestamp < this.CACHE_TTL_MS) {
       return this.cachedActiveTrips.data;
     }
 
-    const rows = await this.database
+    if (this.activeTripsPending) return this.activeTripsPending;
+    const version = this.cacheVersion;
+    const pending = this.database
       .query(
-        `SELECT trips.id, trips.route_id, trips.direction, trips.status, trips.started_at,
-                routes.name AS route_name, buses.display_name, buses.registration_number,
+        `SELECT trips.id, trips.driver_id, trips.route_id, trips.direction, trips.status, trips.started_at,
+                trips.capacity, trips.passenger_count, trips.occupancy_version,
+                routes.name AS route_name, routes.is_active AS route_is_active, buses.display_name, buses.registration_number,
                 latest.latitude, latest.longitude, latest.accuracy_meters, latest.recorded_at
          FROM trips
          JOIN routes ON routes.id = trips.route_id
          JOIN buses ON buses.id = trips.bus_id
-         LEFT JOIN LATERAL (
-           SELECT latitude, longitude, accuracy_meters, recorded_at
-           FROM trip_locations WHERE trip_id = trips.id
-           ORDER BY recorded_at DESC LIMIT 1
-         ) latest ON TRUE
+         LEFT JOIN trip_latest_locations latest ON latest.trip_id=trips.id
          WHERE trips.status = 'active'
-         ORDER BY trips.started_at DESC`,
+         ORDER BY trips.started_at DESC LIMIT 1001`,
       )
-      .then((result) => result.rows);
+      .then((result) => {
+        if(result.rows.length>1000)throw new HttpException('Active fleet exceeds legacy snapshot limit; request a paginated snapshot',413);
+        return result.rows;
+      });
 
-    this.cachedActiveTrips = { data: rows, timestamp: now };
-    return rows;
+    this.activeTripsPending = pending;
+    try {
+      const rows = await pending;
+      if (version === this.cacheVersion) this.cachedActiveTrips = { data: rows, timestamp: Date.now() };
+      return rows;
+    } finally {
+      if (this.activeTripsPending === pending) this.activeTripsPending = null;
+    }
   }
 
   @Roles("admin")
   @Get("drivers")
-  drivers() {
-    return this.database
-      .query(
-        `SELECT id, university_id, full_name, email, phone, status
-         FROM app_users WHERE role = 'driver' ORDER BY full_name`,
-      )
-      .then((result) => result.rows);
+  drivers(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT id, university_id, full_name, email, phone, status
+         FROM app_users WHERE role = 'driver' `,[],query,response);
   }
 
   @Roles("admin")
   @Get("students")
-  students() {
-    return this.database
-      .query(
-        `SELECT id, university_id, full_name, email
+  students(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT id, university_id, full_name, email
          FROM app_users WHERE role = 'student' AND status = 'active'
-         ORDER BY full_name`,
-      )
-      .then((result) => result.rows);
+         `,[],query,response);
+  }
+
+  @Roles('admin')
+  @Get('students/:studentId/locations/history')
+  studentHistory(@Param('studentId',new ParseUUIDPipe()) id:string,@Query() query:HistoryQuery){
+    return readHistory(this.database,'user_locations',id,query);
+  }
+  @Roles('admin')
+  @Get('trips/:tripId/locations/history')
+  async tripHistory(@Param('tripId',new ParseUUIDPipe()) id:string,@Query() query:HistoryQuery,@Req() req:any){
+    await this.access.requireTrip(req.user,id);
+    return readHistory(this.database,'trip_locations',id,query);
   }
 
   @Roles("admin", "student")
   @Get("students/:studentId/location")
-  studentLocation(@Param("studentId") studentId: string, @Req() req: any) {
+  studentLocation(@Param("studentId", new ParseUUIDPipe()) studentId: string, @Req() req: any) {
     if (req.user?.role === "student" && req.user.id !== studentId) {
       throw new ForbiddenException("You can only access your own location data");
     }
     return this.database
       .query(
         `SELECT id, user_id, latitude, longitude, accuracy_meters, recorded_at
-         FROM user_locations WHERE user_id = $1
-         ORDER BY recorded_at DESC LIMIT 1`,
+         FROM user_latest_locations WHERE user_id = $1`,
         [studentId],
       )
       .then((result) => result.rows[0] ?? null);
   }
 
-  @Roles("student", "admin", "driver")
+  @Roles("student", "admin")
   @Post("students/location")
   recordStudentLocation(@Body() location: StudentLocationDto, @Req() req: any) {
     if (req.user?.role === "student" && req.user.id !== location.studentId) {
@@ -419,13 +487,9 @@ export class ShuttleController {
 
   @Public()
   @Get("buses")
-  buses() {
-    return this.database
-      .query(
-        `SELECT id, registration_number, display_name, capacity, is_active
-         FROM buses ORDER BY registration_number`,
-      )
-      .then((result) => result.rows);
+  buses(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT id, registration_number, display_name, capacity, is_active
+         FROM buses `,[],query,response);
   }
 
   @Roles("admin")
@@ -443,41 +507,46 @@ export class ShuttleController {
 
   @Roles("admin")
   @Get("reports/summary")
-  reportSummary() {
-    return this.database
-      .query(
-        `SELECT routes.name AS route_name,
-                COUNT(DISTINCT trips.id)::text AS trip_count,
-                COALESCE(SUM(occupancy_events.passenger_count), 0)::text AS passenger_count
-         FROM routes
-         LEFT JOIN trips ON trips.route_id = routes.id
-         LEFT JOIN occupancy_events ON occupancy_events.trip_id = trips.id
-         GROUP BY routes.id, routes.name
-         ORDER BY routes.route_number`,
-      )
-      .then((result) => result.rows);
+  reportSummary(@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT r.id,r.name AS route_name,COALESCE(s.trip_count,0)::text AS trip_count,
+      (SELECT sum(t.passenger_count)::text FROM trips t WHERE t.route_id=r.id AND t.status='active') AS passenger_count
+      FROM routes r LEFT JOIN route_trip_totals s ON s.route_id=r.id`,[],query,response);
   }
 
   @Roles("driver", "admin")
   @Post("trips/:tripId/occupancy")
   async recordOccupancy(
-    @Param("tripId") tripId: string,
+    @Param("tripId", new ParseUUIDPipe()) tripId: string,
     @Body() occupancy: OccupancyDto,
+    @Req() req: any,
   ) {
     return this.database
       .query(
-        `INSERT INTO occupancy_events
-           (trip_id, event_type, passenger_count, latitude, longitude)
-         VALUES ($1, 'adjusted', $2, $3, $4)
-         RETURNING id, trip_id, passenger_count, recorded_at`,
+        `WITH authorized_trip AS MATERIALIZED (
+           SELECT id FROM trips
+           WHERE id = $1 AND status = 'active' AND ($5::text = 'admin' OR driver_id = $6::uuid)
+           FOR UPDATE
+         )
+         INSERT INTO occupancy_events
+           (trip_id, event_type, passenger_count, latitude, longitude, revision)
+         SELECT id, 'adjusted', $2, $3, $4, $7::int FROM authorized_trip
+         RETURNING id, trip_id, passenger_count, recorded_at, revision`,
         [
           tripId,
           occupancy.passengerCount,
-          occupancy.latitude,
-          occupancy.longitude,
+          occupancy.latitude ?? null,
+          occupancy.longitude ?? null,
+          req.user.role, req.user.id, occupancy.expectedVersion === undefined ? null : occupancy.expectedVersion+1,
         ],
       )
-      .then((result) => result.rows[0]);
+      .then((result) => {
+        if (!result.rows[0]) throw new ForbiddenException("Active trip is not owned by this driver");
+        this.invalidateTrips();
+        return result.rows[0];
+      }).catch((error:{code?:string})=>{
+        if(error.code==='23505')throw new ConflictException('Occupancy changed; refresh the trip before retrying');
+        throw error;
+      });
   }
 
   @Roles("admin")
@@ -500,6 +569,38 @@ export class ShuttleController {
       .then((result) => result.rows[0]);
   }
 
+  @Roles('driver','admin')
+  @Get('assignments')
+  async assignments(@Req() req:any,@Query() query:ListQuery={},@Res({passthrough:true}) response?:Response) {
+    return listPage((sql,values)=>this.database.query(sql,values),`SELECT a.id,a.driver_id,a.bus_id,a.route_id,a.direction,a.is_active,a.created_at,r.name AS route_name,b.registration_number,b.capacity
+      FROM driver_assignments a JOIN routes r ON r.id=a.route_id JOIN buses b ON b.id=a.bus_id
+      WHERE ($1='admin' OR a.driver_id=$2) AND a.is_active`,[req.user.role,req.user.id],query,response);
+  }
+
+  @Roles('admin')
+  @Post('assignments')
+  async assign(@Body() body:AssignmentDto) {
+    return (await this.database.query(`INSERT INTO driver_assignments(driver_id,bus_id,route_id,direction)
+      VALUES($1,$2,$3,$4) RETURNING *`,[body.driverId,body.busId,body.routeId,body.direction])).rows[0];
+  }
+  @Roles('admin')
+  @Delete('assignments/:id')
+  async unassign(@Param('id',new ParseUUIDPipe()) id:string) {
+    try {
+      return (await this.database.query('UPDATE driver_assignments SET is_active=false WHERE id=$1 RETURNING id',[id])).rows[0]??null;
+    } catch(error) {
+      if((error as {code?:string}).code==='23505')throw new ConflictException('Complete or cancel the active trip before deactivating its assignment');
+      throw error;
+    }
+  }
+  @Roles('driver')
+  @Get('trips/current')
+  async currentTrip(@Req() req:any) {
+    // Never recover from a process-local active-trip cache.
+    return {trip:(await this.database.query(`SELECT t.id,t.driver_id,t.route_id,t.bus_id,t.direction,t.status,t.started_at,t.ended_at,t.assignment_id,t.capacity,t.passenger_count,t.occupancy_version,r.name AS route_name FROM trips t JOIN routes r ON r.id=t.route_id
+      WHERE t.driver_id=$1 AND t.status='active'`,[req.user.id])).rows[0]??null};
+  }
+
   @Roles("driver", "admin")
   @Post("trips")
   startTrip(@Body() trip: TripDto, @Req() req: any) {
@@ -507,7 +608,7 @@ export class ShuttleController {
       throw new ForbiddenException("Drivers can only start their own assigned trips");
     }
     return this.database
-      .query(
+      .query<{ id: string; route_id: string; bus_id: string; driver_id: string; direction: string; status: string; started_at: string }>(
         `SELECT id, route_id, bus_id, driver_id, direction, status, started_at
          FROM trips
          WHERE status = 'active' AND (bus_id = $1 OR driver_id = $2)
@@ -516,44 +617,57 @@ export class ShuttleController {
       )
       .then(async (activeResult) => {
         if (activeResult.rows[0]) {
-          return activeResult.rows[0];
+          const existing = activeResult.rows[0];
+          if (existing.driver_id !== trip.driverId || existing.bus_id !== trip.busId || existing.route_id !== trip.routeId || existing.direction !== trip.direction) {
+            throw new ConflictException('Driver or bus already has an active trip');
+          }
+          return existing;
         }
 
         const newTrip = await this.database
           .query<{ id: string; route_id: string; bus_id: string; driver_id: string; direction: string; status: "active"; started_at: string }>(
             `INSERT INTO trips (route_id, bus_id, driver_id, direction, status, started_at)
-             VALUES ($1, $2, $3, $4, 'active', now())
+             SELECT $1, $2, $3, $4, 'active', now()
+             WHERE EXISTS (SELECT 1 FROM app_users WHERE id = $3 AND role = 'driver' AND status = 'active')
+               AND EXISTS (SELECT 1 FROM routes WHERE id = $1 AND is_active)
+               AND EXISTS (SELECT 1 FROM buses WHERE id = $2 AND is_active)
              RETURNING id, route_id, bus_id, driver_id, direction, status, started_at`,
             [trip.routeId, trip.busId, trip.driverId, trip.direction],
           )
           .then((result) => result.rows[0]);
 
-        this.cachedActiveTrips = null;
-        this.shuttleGateway.broadcastTripStatus({
+        if (!newTrip) throw new ConflictException("Driver, bus or route is unavailable");
+        this.invalidateTrips();
+        await this.shuttleGateway.broadcastTripStatus({
           tripId: newTrip.id,
           routeId: newTrip.route_id,
           status: "active",
         });
 
         return newTrip;
+      }).catch((error: { code?: string }) => {
+        if (error.code === '42501') throw new ForbiddenException('No authorized assignment for this driver, bus, route and direction');
+        if (error.code === '23505') throw new ConflictException('Driver or bus already has an active trip');
+        throw error;
       });
   }
 
   @Roles("driver", "admin")
   @Put("trips/:tripId/end")
-  async endTrip(@Param("tripId") tripId: string) {
+  async endTrip(@Param("tripId", new ParseUUIDPipe()) tripId: string, @Req() req: any) {
     const updated = await this.database
       .query<{ id: string; route_id: string; status: "completed"; started_at: string; ended_at: string }>(
         `UPDATE trips SET status = 'completed', ended_at = now()
-         WHERE id = $1 AND status = 'active'
+         WHERE id = $1 AND status = 'active' AND ($2::text = 'admin' OR driver_id = $3::uuid)
          RETURNING id, route_id, status, started_at, ended_at`,
-        [tripId],
+        [tripId, req.user.role, req.user.id],
       )
       .then((result) => result.rows[0] ?? null);
 
+    if (!updated) throw new ForbiddenException("Active trip is not owned by this driver");
     if (updated) {
-      this.cachedActiveTrips = null;
-      this.shuttleGateway.broadcastTripStatus({
+      this.invalidateTrips();
+      await this.shuttleGateway.broadcastTripStatus({
         tripId,
         routeId: updated.route_id,
         status: "completed",
@@ -565,19 +679,20 @@ export class ShuttleController {
 
   @Roles("driver", "admin")
   @Put("trips/:tripId/cancel")
-  async cancelTrip(@Param("tripId") tripId: string) {
+  async cancelTrip(@Param("tripId", new ParseUUIDPipe()) tripId: string, @Req() req: any) {
     const updated = await this.database
       .query<{ id: string; route_id: string; status: "cancelled"; started_at: string; ended_at: string }>(
         `UPDATE trips SET status = 'cancelled', ended_at = now()
-         WHERE id = $1 AND status = 'active'
+         WHERE id = $1 AND status = 'active' AND ($2::text = 'admin' OR driver_id = $3::uuid)
          RETURNING id, route_id, status, started_at, ended_at`,
-        [tripId],
+        [tripId, req.user.role, req.user.id],
       )
       .then((result) => result.rows[0] ?? null);
 
+    if (!updated) throw new ForbiddenException("Active trip is not owned by this driver");
     if (updated) {
-      this.cachedActiveTrips = null;
-      this.shuttleGateway.broadcastTripStatus({
+      this.invalidateTrips();
+      await this.shuttleGateway.broadcastTripStatus({
         tripId,
         routeId: updated.route_id,
         status: "cancelled",
@@ -590,33 +705,41 @@ export class ShuttleController {
   @Roles("driver", "admin")
   @Post("trips/:tripId/location")
   async recordLocation(
-    @Param("tripId") tripId: string,
+    @Param("tripId", new ParseUUIDPipe()) tripId: string,
     @Body() location: LocationDto,
+    @Req() req: any,
   ) {
     const recorded = await this.database
       .query<{ id: string; trip_id: string; latitude: string; longitude: string; accuracy_meters: string | null; recorded_at: string }>(
-        `INSERT INTO trip_locations (trip_id, latitude, longitude, accuracy_meters)
-         VALUES ($1, $2, $3, $4)
+        `WITH authorized_trip AS MATERIALIZED (
+           SELECT id FROM trips
+           WHERE id = $1 AND status = 'active' AND ($5::text = 'admin' OR driver_id = $6::uuid)
+           FOR SHARE
+         )
+         INSERT INTO trip_locations (trip_id, latitude, longitude, accuracy_meters)
+         SELECT id, $2, $3, $4 FROM authorized_trip
          RETURNING id, trip_id, latitude, longitude, accuracy_meters, recorded_at`,
         [
           tripId,
           location.latitude,
           location.longitude,
           location.accuracyMeters ?? null,
+          req.user.role, req.user.id,
         ],
       )
       .then((result) => result.rows[0]);
+
+    if (!recorded) throw new ForbiddenException("Active trip is not owned by this driver");
 
     // Find trip route_id for targeted room broadcast
     const trip = await this.database
       .query<{ route_id: string }>(`SELECT route_id FROM trips WHERE id = $1 LIMIT 1`, [tripId])
       .then((res) => res.rows[0]);
 
-    // Invalidate activeTrips in-memory cache
-    this.cachedActiveTrips = null;
+    // Keep snapshot caching bounded by TTL; GPS updates are streamed.
 
     // Instant WebSocket broadcast (Zero latency)
-    this.shuttleGateway.broadcastLocationUpdate({
+    await this.shuttleGateway.broadcastLocationUpdate({
       tripId,
       routeId: trip?.route_id,
       latitude: Number(location.latitude),
@@ -628,14 +751,14 @@ export class ShuttleController {
     return recorded;
   }
 
-  @Public()
+  @Roles('student','driver','admin')
   @Get("trips/:tripId/location")
-  latestLocation(@Param("tripId") tripId: string) {
+  async latestLocation(@Param("tripId", new ParseUUIDPipe()) tripId: string,@Req() req:any) {
+    await this.access.requireTrip(req.user,tripId);
     return this.database
       .query(
         `SELECT id, trip_id, latitude, longitude, accuracy_meters, recorded_at
-         FROM trip_locations WHERE trip_id = $1
-         ORDER BY recorded_at DESC LIMIT 1`,
+         FROM trip_latest_locations WHERE trip_id = $1`,
         [tripId],
       )
       .then((result) => result.rows[0] ?? null);

@@ -17,6 +17,11 @@ const passport_1 = require("@nestjs/passport");
 const throttler_1 = require("@nestjs/throttler");
 const schedule_1 = require("@nestjs/schedule");
 const core_1 = require("@nestjs/core");
+const database_module_1 = require("./database.module");
+const session_service_1 = require("./auth/session.service");
+const route_access_service_1 = require("./auth/route-access.service");
+const rate_limit_store_1 = require("./auth/rate-limit.store");
+const identity_throttler_guard_1 = require("./auth/identity-throttler.guard");
 const auth_controller_1 = require("./auth.controller");
 const database_service_1 = require("./database.service");
 const shuttle_controller_1 = require("./shuttle.controller");
@@ -24,12 +29,28 @@ const shuttle_gateway_1 = require("./shuttle.gateway");
 const jwt_strategy_1 = require("./auth/jwt.strategy");
 const jwt_auth_guard_1 = require("./auth/jwt-auth.guard");
 const roles_guard_1 = require("./auth/roles.guard");
+const security_config_1 = require("./security-config");
 const roles_decorator_1 = require("./auth/roles.decorator");
 let HealthController = class HealthController {
+    database;
+    constructor(database) {
+        this.database = database;
+    }
+    async ready() {
+        await this.database.query("SELECT 1");
+        return { status: "ready" };
+    }
     getHealth() {
         return { status: "ok", service: "uiu-shuttle-backend", timestamp: new Date().toISOString() };
     }
 };
+__decorate([
+    (0, roles_decorator_1.Public)(),
+    (0, common_1.Get)("ready"),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", []),
+    __metadata("design:returntype", Promise)
+], HealthController.prototype, "ready", null);
 __decorate([
     (0, roles_decorator_1.Public)(),
     (0, common_1.Get)(),
@@ -38,7 +59,8 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], HealthController.prototype, "getHealth", null);
 HealthController = __decorate([
-    (0, common_1.Controller)("health")
+    (0, common_1.Controller)("health"),
+    __metadata("design:paramtypes", [database_service_1.DatabaseService])
 ], HealthController);
 let AppModule = class AppModule {
 };
@@ -52,29 +74,27 @@ exports.AppModule = AppModule = __decorate([
                 imports: [config_1.ConfigModule],
                 inject: [config_1.ConfigService],
                 useFactory: (config) => ({
-                    secret: config.get("JWT_SECRET", "local-development-secret-change-me"),
-                    signOptions: { expiresIn: "2h" },
+                    secret: (0, security_config_1.jwtSecret)(config),
+                    signOptions: { algorithm: "HS256", expiresIn: "2h" },
                 }),
             }),
-            throttler_1.ThrottlerModule.forRoot([
-                {
-                    ttl: 60000,
-                    limit: 100,
-                },
-            ]),
+            database_module_1.DatabaseModule,
+            throttler_1.ThrottlerModule.forRootAsync({
+                imports: [database_module_1.DatabaseModule], inject: [database_service_1.DatabaseService],
+                useFactory: (database) => ({ throttlers: [{ ttl: 60000, limit: 100 }], storage: new rate_limit_store_1.PgRateLimitStore(database) }),
+            }),
             schedule_1.ScheduleModule.forRoot(),
         ],
         controllers: [HealthController, auth_controller_1.AuthController, shuttle_controller_1.ShuttleController],
         providers: [
-            database_service_1.DatabaseService,
+            session_service_1.SessionService, route_access_service_1.RouteAccessService, rate_limit_store_1.PgRateLimitStore,
             shuttle_gateway_1.ShuttleGateway,
             jwt_strategy_1.JwtStrategy,
             jwt_auth_guard_1.JwtAuthGuard,
             roles_guard_1.RolesGuard,
-            {
-                provide: core_1.APP_GUARD,
-                useClass: throttler_1.ThrottlerGuard,
-            },
+            { provide: core_1.APP_GUARD, useClass: jwt_auth_guard_1.JwtAuthGuard },
+            { provide: core_1.APP_GUARD, useClass: roles_guard_1.RolesGuard },
+            { provide: core_1.APP_GUARD, useClass: identity_throttler_guard_1.IdentityThrottlerGuard },
         ],
     })
 ], AppModule);

@@ -6,7 +6,17 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "test:integration": "npm run build && node test/integration.cjs",
+    "migrate": "node scripts/migrate.cjs",
+    "test:baseline": "node test/release-baseline.cjs",
+    "test:phase11": "npm run build && node test/phase11.integration.cjs",
+    "test:phase2": "npm run build && node test/phase2.integration.cjs",
+    "test:phase3": "npm run build && node test/phase3.integration.cjs",
+    "test:scalability": "npm run build && node test/phase3-benchmark.cjs",
+    "test:phase3-migration": "node test/phase3-migration.cjs",
+    "db:audit": "node scripts/database-audit.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.0",
@@ -42,6 +52,7 @@
     "@types/passport-jwt": "^4.0.1",
     "@types/pdfkit": "^0.17.7",
     "@types/pg": "^8.23.1",
+    "socket.io-client": "^4.8.4",
     "ts-node": "^10.9.2",
     "tsconfig-paths": "^4.2.0",
     "typescript": "^5.8.0"

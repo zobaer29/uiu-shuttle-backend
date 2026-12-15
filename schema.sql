@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS trips (
 CREATE INDEX IF NOT EXISTS idx_trips_status_driver ON trips (status, driver_id);
 CREATE INDEX IF NOT EXISTS idx_trips_status_bus ON trips (status, bus_id);
 CREATE INDEX IF NOT EXISTS idx_trips_route_status ON trips (route_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_trips_active_driver ON trips (driver_id) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_trips_active_bus ON trips (bus_id) WHERE status = 'active';
+
 CREATE INDEX IF NOT EXISTS idx_trips_started_at ON trips (started_at DESC);
 
 -- ----------------------------------------------------------------------------
@@ -153,19 +156,10 @@ CREATE INDEX IF NOT EXISTS idx_user_locations_recorded_at ON user_locations (rec
 
 -- ============================================================================
 -- Seed Initial Data (Idempotent: Safe to re-run anytime)
--- Default password: password123 (bcrypt: $2b$10$S7yUF96GH0gAPs1OnmEL.OjKBKUMQN4Ug.UotNKl9yUbZ0Myp3NKu)
+-- No default user credentials are installed.
 -- ============================================================================
 
--- 1. App Users
-INSERT INTO app_users (role, full_name, email, university_id, password_hash, phone, status)
-VALUES
-  ('admin', 'UIU Shuttle Admin', 'admin@uiu.ac.bd', 'admin', '$2b$10$S7yUF96GH0gAPs1OnmEL.OjKBKUMQN4Ug.UotNKl9yUbZ0Myp3NKu', '01700000000', 'active'),
-  ('driver', 'Md. Rahim Ali (Driver)', 'driver1@uiu.ac.bd', 'DRV001', '$2b$10$S7yUF96GH0gAPs1OnmEL.OjKBKUMQN4Ug.UotNKl9yUbZ0Myp3NKu', '01711111111', 'active'),
-  ('student', 'Tanvir Hasan', 'tanvir@bscse.uiu.ac.bd', '011211001', '$2b$10$S7yUF96GH0gAPs1OnmEL.OjKBKUMQN4Ug.UotNKl9yUbZ0Myp3NKu', '01722222222', 'active')
-ON CONFLICT (university_id) DO UPDATE SET
-  full_name = EXCLUDED.full_name,
-  password_hash = EXCLUDED.password_hash,
-  status = EXCLUDED.status;
+-- User accounts are provisioned separately. Development fixtures: dev-seed.sql.
 
 -- 2. Shuttle Routes
 INSERT INTO routes (route_number, name, origin_name, destination_name, is_active)
